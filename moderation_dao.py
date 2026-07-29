@@ -46,7 +46,7 @@ class ModerationDAO(gl.Contract):
         self.quorum = 3
         self.constitution = json.dumps({
             "name": "GenLayer Content Moderation DAO",
-            "version": "2.0",
+            "version": "3.0",
             "rules": {
                 "prohibited": [
                     "Hate speech or discrimination",
@@ -69,7 +69,7 @@ class ModerationDAO(gl.Contract):
             "reputation": {
                 "reward_valid_report": 1,
                 "penalty_invalid_report": 2,
-                "appeal_window_hours": 48,
+                "appeal_window_seconds": 172800,
                 "min_reputation_to_propose": 3,
                 "stake_required": 5
             }
@@ -88,10 +88,10 @@ You are a decentralized content moderation jury. Review this content against com
 COMMUNITY RULES:
 {rules_json}
 
-REPORTED REASON FOR FLAGGING:
+REPORTED REASON:
 {reason}
 
-CONTENT TO REVIEW:
+CONTENT:
 {content[:4000]}
 
 Respond ONLY in this JSON format:
@@ -108,9 +108,28 @@ Respond ONLY in this JSON format:
         result_json = json.loads(gl.eq_principle_strict_eq(fetch_and_judge))
         return result_json
 
+    def _is_duplicate(self, reporter: Address, url: str) -> bool:
+        for v in self.reports.values():
+            data = json.loads(v)
+            if data["reporter"] == reporter.as_hex and data["content_url"] == url and data["status"] in ("PENDING", "IN_REVIEW"):
+                return True
+        return False
+
+    def _within_appeal_window(self, report_timestamp: str) -> bool:
+        rules = json.loads(self.constitution)
+        window = rules["reputation"]["appeal_window_seconds"]
+        now = int(str(gl.message.timestamp))
+        then = int(report_timestamp)
+        return (now - then) <= window
+
     @gl.public.write
     def submit_report(self, content_url: str, reason: str):
         sender = gl.message.sender_address
+        if not content_url or not reason:
+            raise Exception("URL and reason required")
+        if self._is_duplicate(sender, content_url):
+            raise Exception("Duplicate report: this URL already has a pending report from you")
+
         self.report_count += 1
         report_id = str(self.report_count)
 
@@ -154,6 +173,8 @@ Respond ONLY in this JSON format:
         report_data = json.loads(self.reports.get(report_id, "{}"))
         if not report_data or report_data["status"] != "RESOLVED":
             raise Exception("Only resolved reports can be appealed")
+        if not self._within_appeal_window(report_data["timestamp"]):
+            raise Exception("Appeal window has expired")
 
         result = self._review_content(report_data["content_url"], appeal_reason, self.constitution)
         report_data["verdict"] = result["verdict"]
@@ -169,13 +190,9 @@ Respond ONLY in this JSON format:
         sender = gl.message.sender_address
         rep = self.reputation.get(sender, 0)
         rules = json.loads(self.constitution)
-        min_rep = rules["reputation"]["min_reputation_to_propose"]
-
-        if rep < min_rep:
+        if rep < rules["reputation"]["min_reputation_to_propose"]:
             raise Exception("Insufficient reputation to propose changes")
-
-        stakes = self.stakes.get(sender, 0)
-        if stakes < rules["reputation"]["stake_required"]:
+        if self.stakes.get(sender, 0) < rules["reputation"]["stake_required"]:
             raise Exception("Insufficient stake. Deposit reputation first.")
 
         self.proposal_count += 1
@@ -205,10 +222,12 @@ Respond ONLY in this JSON format:
         voters.append(sender.as_hex)
 
         if support:
-            proposal["yes_votes"] += rep
+            proposal["yes_votes"] += 1
         else:
-            proposal["no_votes"] += rep
+            proposal["no_votes"] += 1
         proposal["voters"] = json.dumps(voters)
+
+        self.reputation[sender] -= 1
 
         if proposal["yes_votes"] >= self.quorum:
             proposal["status"] = "PASSED"
